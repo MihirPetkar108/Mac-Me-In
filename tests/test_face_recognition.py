@@ -1,0 +1,216 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+import warnings
+from unittest.mock import patch
+
+import numpy as np
+
+from src.embedding_config import ALIGNMENT_VERSION
+from src.face_recognition import (
+    FaceRecognition,
+    aggregate_similarity,
+    face_box_from_landmarks,
+    load_registered_embeddings,
+    validate_embedding_matrix,
+)
+
+
+def _manifest(username, count, embedding_file=None, **overrides):
+    metadata = {
+        "username": username,
+        "status": "complete",
+        "alignment_version": ALIGNMENT_VERSION,
+        "embedding_dimensions": 512,
+        "successful_embeddings": count,
+        "embedding_file": embedding_file or f"{username}.npy",
+    }
+    metadata.update(overrides)
+    return metadata
+
+
+class EmbeddingValidationTests(unittest.TestCase):
+    def test_validates_shape_finite_values_and_unit_norm(self):
+        vector = np.zeros(512, dtype=np.float32)
+        vector[0] = 1
+        matrix = np.stack((vector, vector))
+        self.assertEqual(validate_embedding_matrix(matrix).shape, (2, 512))
+
+        with self.assertRaisesRegex(ValueError, "shape"):
+            validate_embedding_matrix(np.ones((512,), dtype=np.float32))
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            validate_embedding_matrix(np.full((1, 512), np.nan, dtype=np.float32))
+        with self.assertRaisesRegex(ValueError, "L2-normalized"):
+            validate_embedding_matrix(np.ones((1, 512), dtype=np.float32))
+
+    def test_metadata_loader_filters_stale_partial_and_archived_files(self):
+        vector = np.zeros(512, dtype=np.float32)
+        vector[0] = 1
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            np.save(root / "Alice.npy", np.stack((vector, vector)))
+            (root / "Alice.json").write_text(
+                json.dumps(_manifest("Alice", 2)), encoding="utf-8"
+            )
+
+            # A complete-looking manifest cannot redirect loading to an archive.
+            np.save(root / "Bob.legacy_mirrored.npy", np.stack((vector,)))
+            (root / "Bob.json").write_text(
+                json.dumps(_manifest(
+                    "Bob", 1, embedding_file="Bob.legacy_mirrored.npy"
+                )),
+                encoding="utf-8",
+            )
+
+            (root / "Stale.json").write_text(
+                json.dumps(_manifest("Stale", 1, status="stale")),
+                encoding="utf-8",
+            )
+            (root / "OldVersion.json").write_text(
+                json.dumps(_manifest("OldVersion", 1, alignment_version="old")),
+                encoding="utf-8",
+            )
+            np.save(root / "WrongNorm.npy", np.ones((1, 512), dtype=np.float32))
+            (root / "WrongNorm.json").write_text(
+                json.dumps(_manifest("WrongNorm", 1)), encoding="utf-8"
+            )
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                users = load_registered_embeddings(root)
+
+        self.assertEqual(set(users), {"Alice"})
+        self.assertEqual(users["Alice"].shape, (2, 512))
+
+
+class SimilarityAndUnknownTests(unittest.TestCase):
+    def setUp(self):
+        self.alice = np.zeros(512, dtype=np.float32)
+        self.alice[0] = 1
+        self.bob = np.zeros(512, dtype=np.float32)
+        self.bob[1] = 1
+
+    def _recognizer(self, threshold=0.8, margin=0.1):
+        recognizer = FaceRecognition.__new__(FaceRecognition)
+        recognizer.registered_users = {
+            "Alice": np.stack((self.alice, self.alice, self.alice)),
+            "Bob": np.stack((self.bob, self.bob, self.bob)),
+        }
+        recognizer.top_k = 3
+        recognizer.similarity_threshold = threshold
+        recognizer.minimum_margin = margin
+        return recognizer
+
+    def test_aggregates_top_reference_cosines(self):
+        matrix = np.stack((self.alice, self.alice, self.bob))
+        self.assertAlmostEqual(aggregate_similarity(self.alice, matrix, top_k=2), 1.0)
+        self.assertAlmostEqual(aggregate_similarity(self.alice, matrix, top_k=3), 2 / 3)
+
+    def test_identifies_best_match_above_both_thresholds(self):
+        match = self._recognizer().classify_embedding(self.alice)
+        self.assertEqual(match.username, "Alice")
+        self.assertAlmostEqual(match.similarity, 1.0)
+        self.assertAlmostEqual(match.margin, 1.0)
+
+    def test_returns_unknown_for_low_confidence(self):
+        unknown = np.zeros(512, dtype=np.float32)
+        unknown[2] = 1
+        match = self._recognizer().classify_embedding(unknown)
+        self.assertIsNone(match.username)
+        self.assertEqual(match.reason, "similarity is below threshold")
+
+    def test_returns_unknown_for_insufficient_margin(self):
+        recognizer = self._recognizer(margin=0.1)
+        recognizer.registered_users["Bob"] = recognizer.registered_users["Alice"].copy()
+        match = recognizer.classify_embedding(self.alice)
+        self.assertIsNone(match.username)
+        self.assertEqual(match.reason, "best and second-best scores are too close")
+
+    def test_uncalibrated_threshold_never_claims_identity(self):
+        match = self._recognizer(threshold=None).classify_embedding(self.alice)
+        self.assertIsNone(match.username)
+        self.assertEqual(match.reason, "confidence threshold is uncalibrated")
+
+
+class FrameCoordinateTests(unittest.TestCase):
+    def test_boxes_use_unmirrored_frame_pixel_coordinates(self):
+        landmarks = [
+            SimpleNamespace(x=0.2, y=0.1),
+            SimpleNamespace(x=0.6, y=0.8),
+        ]
+        self.assertEqual(
+            face_box_from_landmarks(landmarks, (240, 320, 3)),
+            (44, 0, 211, 217),
+        )
+
+    def test_embedding_receives_same_unmirrored_frame_as_landmarker(self):
+        landmarks = [
+            SimpleNamespace(x=0.2, y=0.1),
+            SimpleNamespace(x=0.6, y=0.8),
+        ]
+        fake_landmarker = SimpleNamespace(
+            detect_for_video=lambda image, timestamp: SimpleNamespace(
+                face_landmarks=[landmarks]
+            )
+        )
+        recognizer = FaceRecognition.__new__(FaceRecognition)
+        recognizer.landmarker = fake_landmarker
+        recognizer.last_timestamp_ms = -1
+        recognizer.registered_users = {"Alice": np.eye(1, 512, dtype=np.float32)}
+        recognizer.top_k = 1
+        recognizer.similarity_threshold = 0.8
+        recognizer.minimum_margin = 0.1
+
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        before = frame.copy()
+        with patch("src.face_recognition.get_embedding", return_value=np.eye(1, 512, dtype=np.float32)[0]) as get_embedding:
+            results = recognizer.recognize_frame(frame, timestamp_ms=10)
+
+        self.assertIs(get_embedding.call_args.args[0], frame)
+        np.testing.assert_array_equal(frame, before)
+        self.assertEqual(results[0]["box"], (44, 0, 211, 217))
+        self.assertEqual(results[0]["username"], "Alice")
+
+    def test_no_face_frame_returns_empty_results(self):
+        recognizer = FaceRecognition.__new__(FaceRecognition)
+        recognizer.landmarker = SimpleNamespace(
+            detect_for_video=lambda image, timestamp: SimpleNamespace(face_landmarks=[])
+        )
+        recognizer.last_timestamp_ms = -1
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+        self.assertEqual(recognizer.recognize_frame(frame), [])
+
+    def test_processes_multiple_faces_from_one_landmarker_result(self):
+        points_a = [SimpleNamespace(x=0.1, y=0.1), SimpleNamespace(x=0.4, y=0.5)]
+        points_b = [SimpleNamespace(x=0.6, y=0.2), SimpleNamespace(x=0.9, y=0.8)]
+        recognizer = FaceRecognition.__new__(FaceRecognition)
+        recognizer.landmarker = SimpleNamespace(
+            detect_for_video=lambda image, timestamp: SimpleNamespace(
+                face_landmarks=[points_a, points_b]
+            )
+        )
+        recognizer.last_timestamp_ms = -1
+        alice = np.eye(1, 512, dtype=np.float32)[0]
+        bob = np.eye(1, 512, k=1, dtype=np.float32)[0]
+        recognizer.registered_users = {
+            "Alice": np.stack((alice,)),
+            "Bob": np.stack((bob,)),
+        }
+        recognizer.top_k = 1
+        recognizer.similarity_threshold = 0.8
+        recognizer.minimum_margin = 0.1
+
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        with patch(
+            "src.face_recognition.get_embedding",
+            side_effect=(alice, bob),
+        ):
+            results = recognizer.recognize_frame(frame, timestamp_ms=20)
+
+        self.assertEqual([result["username"] for result in results], ["Alice", "Bob"])
+
+
+if __name__ == "__main__":
+    unittest.main()
