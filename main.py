@@ -1,34 +1,72 @@
 import cv2
 
+from src.face_detection import FaceDetector
+
+
 def start_camera():
 
-    # Access default camera
     cap = cv2.VideoCapture(0)
 
     if not cap.isOpened():
         print("Error: Cannot access camera")
         return
 
+    face_detector = FaceDetector()
+
     print("Camera started successfully!")
 
-    while True:
+    try:
 
-        # Capture frame
-        ret, frame = cap.read()
+        while True:
 
-        if not ret:
-            print("Failed to capture frame")
-            break
+            ret, frame = cap.read()
 
-        # Display video
-        cv2.imshow("Face Unlock - Camera", frame)
+            if not ret:
+                break
 
-        # Press Q to exit
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+            # Detect faces
+            faces = face_detector.detect_faces(frame)
 
-    cap.release()
-    cv2.destroyAllWindows()
+            # Draw bounding boxes
+            for face in faces:
+
+                x = face["x"]
+                y = face["y"]
+                w = face["width"]
+                h = face["height"]
+
+                confidence = face["confidence"]
+
+                cv2.rectangle(
+                    frame,
+                    (x, y),
+                    (x + w, y + h),
+                    (0, 255, 0),
+                    2
+                )
+
+                label = f"Face: {confidence:.2f}"
+
+                cv2.putText(
+                    frame,
+                    label,
+                    (x, y - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 0),
+                    2
+                )
+
+            cv2.imshow("Face Unlock - Face Detection", frame)
+
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+
+    finally:
+
+        cap.release()
+        face_detector.close()
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
