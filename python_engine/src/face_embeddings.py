@@ -4,9 +4,11 @@ import numpy as np
 import onnxruntime as ort
 from pathlib import Path
 
+from .local_paths import engine_resource_directory
+
 
 # ArcFace model configuration
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = engine_resource_directory(Path(__file__).resolve().parents[1])
 MODEL_PATH = PROJECT_ROOT / "models" / "arcface.onnx"
 
 INPUT_SIZE = (112, 112)
@@ -74,7 +76,7 @@ def load_model():
     return session
 
 
-def align_face(image, landmarks):
+def align_face(image, landmarks=None, source_points=None):
 
     """
     Align face using five facial landmarks.
@@ -84,14 +86,18 @@ def align_face(image, landmarks):
 
     h, w = image.shape[:2]
 
-    # Extract five important facial landmarks
-    source_points = np.array([
-        [
-            landmarks[index].x * w,
-            landmarks[index].y * h
-        ]
-        for index in LANDMARK_INDICES
-    ], dtype=np.float32)
+    if source_points is None:
+        if landmarks is None:
+            raise ValueError("Face landmarks are required for ArcFace alignment.")
+        # Keep the existing MediaPipe landmark mapping for enrollment and fallback.
+        source_points = np.array([
+            [landmarks[index].x * w, landmarks[index].y * h]
+            for index in LANDMARK_INDICES
+        ], dtype=np.float32)
+    else:
+        source_points = np.asarray(source_points, dtype=np.float32)
+        if source_points.shape != (5, 2) or not np.all(np.isfinite(source_points)):
+            raise ValueError("source_points must contain five finite (x, y) points.")
 
     # Calculate transformation matrix
     transformation_matrix, _ = cv2.estimateAffinePartial2D(
@@ -165,7 +171,7 @@ def normalize_embedding(embedding):
     return embedding / norm
 
 
-def get_embedding(face_image, landmarks=None):
+def get_embedding(face_image, landmarks=None, source_points=None):
 
     """
     Generate ArcFace embedding for a face.
@@ -181,11 +187,12 @@ def get_embedding(face_image, landmarks=None):
         load_model()
 
     # Align face if landmarks are provided
-    if landmarks is not None:
+    if landmarks is not None or source_points is not None:
 
         face_image = align_face(
             face_image,
-            landmarks
+            landmarks,
+            source_points=source_points,
         )
 
     # Preprocess image

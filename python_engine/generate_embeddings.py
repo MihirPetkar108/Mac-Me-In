@@ -1,24 +1,45 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 import re
 from pathlib import Path
 
 import cv2
-import mediapipe as mp
 import numpy as np
 
-from python_engine.src.face_embeddings import get_embedding, get_model_fingerprint, load_model
-from python_engine.src.embedding_config import (
-    ALIGNMENT_VERSION,
-    PREPROCESSING_VERSION,
-    UNMIRRORED_CROP_MARKER,
-)
+if __package__:
+    from .src.face_embeddings import (
+        get_embedding,
+        get_model_fingerprint,
+        load_model,
+    )
+    from .src.embedding_config import (
+        ALIGNMENT_VERSION,
+        PREPROCESSING_VERSION,
+        UNMIRRORED_CROP_MARKER,
+    )
+    from .src.local_paths import engine_resource_directory, local_data_directory
+    from .src.mediapipe_runtime import mp
+else:
+    from src.face_embeddings import (
+        get_embedding,
+        get_model_fingerprint,
+        load_model,
+    )
+    from src.embedding_config import (
+        ALIGNMENT_VERSION,
+        PREPROCESSING_VERSION,
+        UNMIRRORED_CROP_MARKER,
+    )
+    from src.local_paths import engine_resource_directory, local_data_directory
+    from src.mediapipe_runtime import mp
 
 
-ROOT_DIR = Path(__file__).resolve().parent
-REGISTERED_FACES_DIR = ROOT_DIR / "data" / "registered_faces"
-EMBEDDINGS_DIR = ROOT_DIR / "data" / "embeddings"
+ROOT_DIR = engine_resource_directory(Path(__file__).resolve().parent)
+DATA_DIR = local_data_directory(ROOT_DIR)
+REGISTERED_FACES_DIR = DATA_DIR / "registered_faces"
+EMBEDDINGS_DIR = DATA_DIR / "embeddings"
 LANDMARKER_MODEL_PATH = ROOT_DIR / "models" / "face_landmarker.task"
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
@@ -107,7 +128,8 @@ def generate_user_embeddings(username):
         )
 
     try:
-        EMBEDDINGS_DIR.mkdir(parents=True, exist_ok=True)
+        EMBEDDINGS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(EMBEDDINGS_DIR, 0o700)
         invalidate_legacy_embeddings(username)
     except OSError as error:
         raise EmbeddingGenerationError(
@@ -215,6 +237,7 @@ def generate_user_embeddings(username):
     if embeddings:
         try:
             np.save(embedding_path, embeddings_array)
+            os.chmod(embedding_path, 0o600)
         except OSError as error:
             output_error = f"Could not save embeddings: {error}"
 
@@ -242,6 +265,7 @@ def generate_user_embeddings(username):
     try:
         with metadata_path.open("w", encoding="utf-8") as metadata_file:
             json.dump(metadata, metadata_file, indent=2)
+        os.chmod(metadata_path, 0o600)
     except OSError as error:
         raise EmbeddingGenerationError(
             f"Could not save processing metadata for '{username}': {error}"

@@ -5,15 +5,18 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import time
 import warnings
+import struct
+import sys
 
 import cv2
-import mediapipe as mp
 import numpy as np
 
-from python_engine.src.embedding_config import ALIGNMENT_VERSION, PREPROCESSING_VERSION
-from python_engine.src.face_embeddings import (
+from .embedding_config import ALIGNMENT_VERSION, PREPROCESSING_VERSION
+from .local_paths import engine_resource_directory, local_data_directory
+from .face_embeddings import (
     get_embedding,
     get_model_fingerprint,
     load_model,
@@ -21,17 +24,24 @@ from python_engine.src.face_embeddings import (
 )
 
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-EMBEDDINGS_DIR = ROOT_DIR / "data" / "embeddings"
+ROOT_DIR = engine_resource_directory(Path(__file__).resolve().parents[1])
+EMBEDDINGS_DIR = local_data_directory(ROOT_DIR) / "embeddings"
 LANDMARKER_MODEL_PATH = ROOT_DIR / "models" / "face_landmarker.task"
 EMBEDDING_SIZE = 512
 # Provisional starting values from the refreshed enrollment comparison:
-# observed genuine Tanmai was about 0.65 and impostor Mihir about 0.23.
+# observed genuine Tanmai was about 0.75 and impostor Mihir about 0.23.
 # Keep these configurable and recalibrate with more genuine/impostor sessions.
-DEFAULT_SIMILARITY_THRESHOLD = 0.50
+DEFAULT_SIMILARITY_THRESHOLD = 0.65
 DEFAULT_MINIMUM_MARGIN = 0.10
 _THRESHOLD_UNSET = object()
 ROW_NORM_TOLERANCE = 1e-3
+BLINK_OPEN_THRESHOLD = 0.25
+BLINK_CLOSED_THRESHOLD = 0.60
+BLINK_MIN_CLOSED_SECONDS = 0.05
+BLINK_MAX_CLOSED_SECONDS = 0.70
+BLINKS_REQUIRED_FOR_LIVENESS = 1
+LIVENESS_LEASE_SECONDS = 10.0
+LIVENESS_TRACK_TIMEOUT_SECONDS = 2.0
 
 
 class RecognitionError(RuntimeError):
@@ -40,6 +50,80 @@ class RecognitionError(RuntimeError):
 
 class CameraError(RecognitionError):
     """Raised when the webcam cannot provide frames."""
+
+
+def _read_exact(stream, length):
+    chunks = bytearray()
+    while len(chunks) < length:
+        chunk = stream.read(length - len(chunks))
+        if not chunk:
+            return None if not chunks else bytes(chunks)
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def iter_camera_frame_stream(stream):
+    """Read a length-prefixed metadata/JPEG packet from the native camera."""
+    while True:
+        print(json.dumps({"event": "frame_request"}), flush=True)
+        header = _read_exact(stream, 4)
+        if header is None:
+            return
+        if len(header) != 4:
+            raise CameraError("Camera frame stream ended during a frame header.")
+
+        packet_size = struct.unpack(">I", header)[0]
+        if packet_size < 4 or packet_size > 16 * 1024 * 1024:
+            raise CameraError("Camera sent an invalid frame size.")
+
+        packet = _read_exact(stream, packet_size)
+        if packet is None or len(packet) != packet_size:
+            raise CameraError("Camera frame stream ended during a frame.")
+
+        metadata_size = struct.unpack(">I", packet[:4])[0]
+        if metadata_size > packet_size - 4:
+            raise CameraError("Camera sent invalid face landmark metadata.")
+        try:
+            metadata = json.loads(packet[4:4 + metadata_size])
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise CameraError("Camera sent unreadable face landmark metadata.") from error
+
+        raw_bgra = packet[4 + metadata_size:]
+        try:
+            width = int(metadata["width"])
+            height = int(metadata["height"])
+            bytes_per_row = int(metadata["bytes_per_row"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise CameraError("Camera sent invalid frame dimensions.") from error
+        if (
+            width < 1 or width > 3840
+            or height < 1 or height > 2160
+            or bytes_per_row < width * 4
+            or bytes_per_row > width * 4 + 4096
+            or len(raw_bgra) != bytes_per_row * height
+        ):
+            raise CameraError("Camera sent invalid frame dimensions or pixel data.")
+        raw_rows = np.frombuffer(raw_bgra, dtype=np.uint8).reshape(height, bytes_per_row)
+        bgra = raw_rows[:, :width * 4].reshape(height, width, 4)
+        frame = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+        raw_faces = metadata.get("faces", [])
+        if not isinstance(raw_faces, list):
+            raise CameraError("Camera sent invalid face data.")
+        faces = []
+        for face in raw_faces:
+            if not isinstance(face, dict):
+                raise CameraError("Camera sent invalid face data.")
+            flat_points = face.get("landmarks")
+            box = face.get("box")
+            try:
+                points = np.asarray(flat_points, dtype=np.float32).reshape((5, 2))
+                pixel_box = tuple(int(value) for value in box)
+            except (TypeError, ValueError) as error:
+                raise CameraError("Camera sent invalid face landmarks.") from error
+            if not np.all(np.isfinite(points)) or len(pixel_box) != 4:
+                raise CameraError("Camera sent invalid face landmarks.")
+            faces.append({"landmarks": points, "box": pixel_box})
+        yield frame, faces
 
 
 @dataclass(frozen=True)
@@ -201,6 +285,8 @@ def _environment_bool(name, explicit_value):
 
 
 def create_landmarker(max_faces):
+    from .mediapipe_runtime import mp
+
     options = mp.tasks.vision.FaceLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(
             model_asset_path=str(LANDMARKER_MODEL_PATH)
@@ -210,8 +296,66 @@ def create_landmarker(max_faces):
         min_face_detection_confidence=0.6,
         min_face_presence_confidence=0.6,
         min_tracking_confidence=0.6,
+        output_face_blendshapes=False,
     )
     return mp.tasks.vision.FaceLandmarker.create_from_options(options)
+
+
+class PassiveLivenessGate:
+    """Require one plausible, synchronized blink before accepting a face."""
+
+    def __init__(self, lease_seconds=LIVENESS_LEASE_SECONDS):
+        self.lease_seconds = float(lease_seconds)
+        self.eye_state = "unknown"
+        self.closed_at = None
+        self.blink_count = 0
+        self.live_until = 0.0
+
+    @property
+    def prompt(self):
+        return "Liveness passed" if self.live_until > 0 else "Blink once to verify"
+
+    def update(self, blendshape_scores, now=None):
+        """Pass briefly after one bilateral blink with plausible timing."""
+        now = time.monotonic() if now is None else float(now)
+        if now < self.live_until:
+            return True
+
+        left = blendshape_scores.get("eyeBlinkLeft")
+        right = blendshape_scores.get("eyeBlinkRight")
+        if left is None or right is None:
+            return False
+
+        eyes_open = left <= BLINK_OPEN_THRESHOLD and right <= BLINK_OPEN_THRESHOLD
+        eyes_closed = left >= BLINK_CLOSED_THRESHOLD and right >= BLINK_CLOSED_THRESHOLD
+
+        if eyes_open:
+            if self.eye_state == "closed" and self.closed_at is not None:
+                closed_duration = now - self.closed_at
+                if BLINK_MIN_CLOSED_SECONDS <= closed_duration <= BLINK_MAX_CLOSED_SECONDS:
+                    self.blink_count += 1
+                    if self.blink_count >= BLINKS_REQUIRED_FOR_LIVENESS:
+                        self.live_until = now + self.lease_seconds
+                        return True
+            self.eye_state = "open"
+            self.closed_at = None
+        elif eyes_closed and self.eye_state == "open":
+            self.eye_state = "closed"
+            self.closed_at = now
+        elif self.eye_state == "closed" and self.closed_at is not None:
+            if now - self.closed_at > BLINK_MAX_CLOSED_SECONDS:
+                self.eye_state = "unknown"
+                self.closed_at = None
+        return False
+
+
+def _blendshape_scores(categories):
+    """Return the MediaPipe category scores needed by the liveness gate."""
+    return {
+        category.category_name: float(category.score)
+        for category in (categories or ())
+        if category.category_name in {"eyeBlinkLeft", "eyeBlinkRight"}
+    }
 
 
 def face_box_from_landmarks(landmarks, frame_shape, padding=0.15):
@@ -254,13 +398,19 @@ class FaceRecognition:
         diagnostic_subject=None,
         diagnostic_interval_seconds=1.0,
         landmarker=None,
+        status_callback=None,
     ):
+        self._engine_started_at = time.perf_counter()
         if not isinstance(max_faces, int) or max_faces < 1:
             raise ValueError("max_faces must be a positive integer.")
         if not isinstance(top_k, int) or top_k < 1:
             raise ValueError("top_k must be a positive integer.")
 
         self.camera_index = camera_index
+        self.status_callback = status_callback
+        self.compare_detectors = os.getenv("MAC_ME_BENCHMARK_DETECTORS") == "1"
+        self.benchmark_condition = os.getenv("MAC_ME_BENCHMARK_CONDITION", "unspecified")
+        self.benchmark_expected_user = os.getenv("MAC_ME_BENCHMARK_EXPECTED_USER")
         self.max_faces = max_faces
         self.top_k = top_k
         self.diagnostic_mode = _environment_bool(
@@ -293,7 +443,9 @@ class FaceRecognition:
         if self.minimum_margin is not None and not 0 <= self.minimum_margin <= 2:
             raise RecognitionError("Minimum margin must be between 0 and 2.")
 
+        embedding_validation_started = time.perf_counter()
         self.registered_users = load_registered_embeddings(embeddings_dir)
+        self._log_startup_timing("Registered embedding validation", embedding_validation_started)
         if not self.registered_users:
             raise RecognitionError(
                 "No valid registered embeddings were found. Regenerate embeddings "
@@ -311,15 +463,96 @@ class FaceRecognition:
                 "multiple users are enrolled. Set MAC_ME_MINIMUM_MARGIN."
             )
 
-        try:
-            load_model()
-            self.landmarker = landmarker or create_landmarker(max_faces)
-        except Exception as error:
-            raise RecognitionError(f"Could not initialize recognition models: {error}") from error
-
+        self.landmarker = landmarker
         self._owns_landmarker = landmarker is None
+        self._models_initialized = False
         self.last_timestamp_ms = -1
         self._closed = False
+        self._liveness_tracks = {}
+        self._next_liveness_track_id = 0
+
+    def initialize_models(self, native_vision=False):
+        """Load ArcFace and the selected detector once before frame processing."""
+        if self._models_initialized:
+            return
+
+        arcface_started = time.perf_counter()
+        try:
+            load_model()
+        except Exception as error:
+            raise RecognitionError(f"Could not initialize ArcFace: {error}") from error
+        self._log_startup_timing("ArcFace initialization", arcface_started)
+
+        if (not native_vision or self.compare_detectors) and self.landmarker is None:
+            mediapipe_started = time.perf_counter()
+            try:
+                self.landmarker = create_landmarker(self.max_faces)
+            except Exception as error:
+                raise RecognitionError(f"Could not initialize MediaPipe: {error}") from error
+            self._owns_landmarker = True
+            self._log_startup_timing("MediaPipe initialization", mediapipe_started)
+        self._models_initialized = True
+        self._log_startup_timing("Total engine startup", self._engine_started_at)
+
+    @staticmethod
+    def _log_startup_timing(stage, started):
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        print(f"[Startup] {stage}: {elapsed_ms:.1f} ms", file=sys.stderr, flush=True)
+
+    def _liveness_for_face(self, box, frame_shape, categories, now, used_tracks):
+        """Associate a face with its own passive liveness history."""
+        if not hasattr(self, "_liveness_tracks"):
+            self._liveness_tracks = {}
+            self._next_liveness_track_id = 0
+
+        expired = [
+            track_id
+            for track_id, track in self._liveness_tracks.items()
+            if now - track["last_seen"] > LIVENESS_TRACK_TIMEOUT_SECONDS
+        ]
+        for track_id in expired:
+            del self._liveness_tracks[track_id]
+
+        if box is None:
+            return False, "Keep your face visible and blink to verify", None
+
+        height, width = frame_shape[:2]
+        center = (
+            ((box[0] + box[2]) * 0.5) / max(width, 1),
+            ((box[1] + box[3]) * 0.5) / max(height, 1),
+        )
+        candidates = []
+        for track_id, track in self._liveness_tracks.items():
+            if track_id in used_tracks:
+                continue
+            dx = center[0] - track["center"][0]
+            dy = center[1] - track["center"][1]
+            distance = (dx * dx + dy * dy) ** 0.5
+            if distance <= 0.18:
+                candidates.append((distance, track_id))
+
+        if candidates:
+            _, track_id = min(candidates)
+            track = self._liveness_tracks[track_id]
+            track["center"] = center
+        else:
+            track_id = self._next_liveness_track_id
+            self._next_liveness_track_id += 1
+            track = {
+                "center": center,
+                "last_seen": now,
+                "gate": PassiveLivenessGate(),
+            }
+            self._liveness_tracks[track_id] = track
+
+        used_tracks.add(track_id)
+        track["last_seen"] = now
+        gate = track["gate"]
+        passed = gate.update(
+            _blendshape_scores(categories),
+            now=now,
+        )
+        return passed, gate.prompt, track_id
 
     def classify_embedding(self, embedding):
         query = np.asarray(embedding, dtype=np.float32)
@@ -347,30 +580,48 @@ class FaceRecognition:
 
         return RecognitionMatch(best_username, best_score, margin, scores, "matched")
 
-    def recognize_frame(self, frame, timestamp_ms=None):
+    def recognize_frame(self, frame, timestamp_ms=None, vision_faces=None):
         """Recognize every face in an unmirrored BGR frame."""
         if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
             raise ValueError("frame must be a BGR image with three channels.")
 
-        if timestamp_ms is None:
-            timestamp_ms = time.monotonic_ns() // 1_000_000
-        timestamp_ms = max(int(timestamp_ms), self.last_timestamp_ms + 1)
-        self.last_timestamp_ms = timestamp_ms
+        if vision_faces is None:
+            if self.landmarker is None:
+                raise RecognitionError("MediaPipe fallback detector is not initialized.")
+            if timestamp_ms is None:
+                timestamp_ms = time.monotonic_ns() // 1_000_000
+            timestamp_ms = max(int(timestamp_ms), self.last_timestamp_ms + 1)
+            self.last_timestamp_ms = timestamp_ms
 
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-        try:
-            result = self.landmarker.detect_for_video(mp_image, timestamp_ms)
-        except Exception as error:
-            raise RecognitionError(f"MediaPipe face detection failed: {error}") from error
+            from .mediapipe_runtime import mp
+
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            try:
+                result = self.landmarker.detect_for_video(mp_image, timestamp_ms)
+            except Exception as error:
+                raise RecognitionError(f"MediaPipe face detection failed: {error}") from error
+            faces = [
+                {
+                    "landmarks": landmarks,
+                    "box": face_box_from_landmarks(landmarks, frame.shape),
+                }
+                for landmarks in result.face_landmarks
+            ]
+        else:
+            faces = vision_faces
 
         recognitions = []
-        for face_index, landmarks in enumerate(result.face_landmarks):
-            box = face_box_from_landmarks(landmarks, frame.shape)
+        for face_index, face in enumerate(faces):
+            landmarks = face.get("landmarks")
+            box = face.get("box")
             try:
-                # Use the same unmirrored BGR frame that produced these
-                # normalized landmarks so alignment coordinates stay consistent.
-                embedding = get_embedding(frame, landmarks)
+                if vision_faces is None:
+                    embedding = get_embedding(frame, landmarks)
+                else:
+                    embedding = get_embedding(frame, source_points=landmarks)
+                # Authentication currently uses face similarity only; no blink
+                # or head-motion liveness gate is applied to the match.
                 match = self.classify_embedding(embedding)
                 ranked = sorted(
                     match.scores.items(),
@@ -403,6 +654,81 @@ class FaceRecognition:
                 recognitions.append(recognition)
                 self._log_diagnostic(face_index, recognition)
         return recognitions
+
+    def compare_vision_with_mediapipe(self, frame, vision_faces):
+        """Compare both landmark paths on this same frame without changing auth."""
+        if self.landmarker is None:
+            return
+        timestamp_ms = max(time.monotonic_ns() // 1_000_000, self.last_timestamp_ms + 1)
+        self.last_timestamp_ms = timestamp_ms
+        from .mediapipe_runtime import mp
+
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_started = time.perf_counter()
+        try:
+            mp_result = self.landmarker.detect_for_video(
+                mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame),
+                timestamp_ms,
+            )
+        except Exception as error:
+            print(f"[Benchmark] MediaPipe comparison failed: {error}", file=sys.stderr, flush=True)
+            return
+        mediapipe_detection_ms = (time.perf_counter() - mp_started) * 1000
+
+        mp_faces = [
+            {
+                "landmarks": points,
+                "box": face_box_from_landmarks(points, frame.shape),
+            }
+            for points in mp_result.face_landmarks
+        ]
+        matches = []
+        arcface_comparison_started = time.perf_counter()
+        for vision_face in vision_faces:
+            vision_box = vision_face["box"]
+            vision_center = ((vision_box[0] + vision_box[2]) / 2, (vision_box[1] + vision_box[3]) / 2)
+            candidates = []
+            for mp_face in mp_faces:
+                mp_box = mp_face["box"]
+                if mp_box is None:
+                    continue
+                mp_center = ((mp_box[0] + mp_box[2]) / 2, (mp_box[1] + mp_box[3]) / 2)
+                distance = ((vision_center[0] - mp_center[0]) ** 2 + (vision_center[1] - mp_center[1]) ** 2) ** 0.5
+                candidates.append((distance, mp_face))
+            if not candidates:
+                continue
+            distance, mp_face = min(candidates, key=lambda item: item[0])
+            if distance > max(frame.shape[:2]) * 0.20:
+                continue
+
+            try:
+                vision_embedding = get_embedding(frame, source_points=vision_face["landmarks"])
+                mp_embedding = get_embedding(frame, mp_face["landmarks"])
+                vision_match = self.classify_embedding(vision_embedding)
+                mp_match = self.classify_embedding(mp_embedding)
+            except Exception as error:
+                print(f"[Benchmark] Embedding comparison failed: {error}", file=sys.stderr, flush=True)
+                continue
+
+            expected = self.benchmark_expected_user
+            matches.append({
+                "embedding_cosine": round(float(np.dot(vision_embedding, mp_embedding)), 5),
+                "decision_agrees": vision_match.username == mp_match.username,
+                "vision_correct": None if expected is None else vision_match.username == expected,
+                "mediapipe_correct": None if expected is None else mp_match.username == expected,
+            })
+
+        print(json.dumps({
+            "event": "detector_comparison",
+            "condition": self.benchmark_condition,
+            "vision_face_count": len(vision_faces),
+            "mediapipe_face_count": len(mp_faces),
+            "mediapipe_detection_ms": round(mediapipe_detection_ms, 1),
+            "arcface_comparison_ms": round(
+                (time.perf_counter() - arcface_comparison_started) * 1000, 1
+            ),
+            "matches": matches,
+        }), flush=True)
 
     def _log_diagnostic(self, face_index, recognition):
         """Emit calibration data without changing the authentication result."""
@@ -451,9 +777,13 @@ class FaceRecognition:
             x1, y1, x2, y2 = box
             if mirrored:
                 x1, x2 = frame_width - x2, frame_width - x1
-            username = recognition["username"] or "Unknown"
             similarity = recognition["similarity"]
-            label = username if similarity is None else f"{username} ({similarity:.2f})"
+            username = recognition["username"] or "Unknown"
+            label = (
+                username
+                if similarity is None
+                else f"{username} ({similarity:.2f})"
+            )
             color = (0, 200, 0) if recognition["username"] else (0, 0, 255)
             cv2.rectangle(output, (x1, y1), (x2, y2), color, 2)
             cv2.putText(
@@ -467,47 +797,91 @@ class FaceRecognition:
             )
         return output
 
-    def run(self):
+    def run(self, frame_stream=None, native_vision=False):
         camera = None
+        verified_username = None
         try:
-            camera = cv2.VideoCapture(self.camera_index)
-            if not camera.isOpened():
-                raise CameraError(f"Cannot access camera {self.camera_index}.")
+            self.initialize_models(native_vision=native_vision)
+            if self.status_callback:
+                self.status_callback("ready")
 
-            while True:
-                ok, frame = camera.read()
-                if not ok or frame is None:
-                    raise CameraError("Camera stopped returning frames.")
+            if frame_stream is None:
+                camera = cv2.VideoCapture(self.camera_index)
+                if not camera.isOpened():
+                    raise CameraError(f"Cannot access camera {self.camera_index}.")
 
-                recognitions = self.recognize_frame(frame)
-                # Draw on the mirrored preview copy so the labels stay
-                # readable; reflect box coordinates to keep them on the face.
-                preview = cv2.flip(frame, 1)
-                preview = self.draw_recognitions(
-                    preview, recognitions, mirrored=True
+                def frames_from_development_camera():
+                    while True:
+                        ok, frame = camera.read()
+                        if not ok or frame is None:
+                            raise CameraError("Camera stopped returning frames.")
+                        yield frame, None
+
+                frames = frames_from_development_camera()
+            else:
+                frames = iter_camera_frame_stream(frame_stream)
+
+            if self.status_callback:
+                self.status_callback("recognizing")
+            processed_frames = 0
+            cpu_started = time.process_time()
+            for frame, vision_faces in frames:
+                started = time.perf_counter()
+                recognitions = self.recognize_frame(
+                    frame,
+                    vision_faces=vision_faces if native_vision else None,
                 )
-                if not recognitions:
-                    cv2.putText(
-                        preview,
-                        "No face detected",
-                        (20, 35),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.7,
-                        (0, 255, 255),
-                        2,
+                if native_vision and self.compare_detectors:
+                    self.compare_vision_with_mediapipe(frame, vision_faces or [])
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                processed_frames += 1
+                print(
+                    json.dumps({
+                        "event": "frame_processed",
+                        "faces": len(recognitions),
+                        "recognition_ms": round(elapsed_ms, 1),
+                    }),
+                    flush=True,
+                )
+                if processed_frames % 30 == 0:
+                    usage = resource.getrusage(resource.RUSAGE_SELF)
+                    cpu_seconds = time.process_time() - cpu_started
+                    max_rss = usage.ru_maxrss
+                    if sys.platform != "darwin":
+                        max_rss *= 1024
+                    print(
+                        f"[Performance] Python CPU (last 30 frames): {cpu_seconds:.2f} s, "
+                        f"peak memory: {max_rss / (1024 * 1024):.1f} MB",
+                        file=sys.stderr,
+                        flush=True,
                     )
-
-                cv2.imshow("Mac-Me-In Face Recognition", preview)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    break
+                    cpu_started = time.process_time()
+                current_verified_username = next(
+                    (
+                        result["username"]
+                        for result in recognitions
+                        if result.get("username")
+                    ),
+                    None,
+                )
+                if current_verified_username != verified_username:
+                    verified_username = current_verified_username
+                    print(
+                        json.dumps(
+                            {
+                                "event": "recognition_status",
+                                "username": verified_username,
+                            }
+                        ),
+                        flush=True,
+                    )
         finally:
             if camera is not None:
                 camera.release()
             self.close()
-            cv2.destroyAllWindows()
 
     def close(self):
-        if not self._closed and self._owns_landmarker:
+        if not self._closed and self._owns_landmarker and self.landmarker is not None:
             self.landmarker.close()
         self._closed = True
 

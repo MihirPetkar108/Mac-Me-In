@@ -1,6 +1,9 @@
 # Virtual Environment
 venv/
 .venv/
+build/
+dist/
+*.spec
 
 # Registered Users Data
 data/*

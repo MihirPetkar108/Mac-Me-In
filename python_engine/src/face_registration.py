@@ -1,15 +1,17 @@
 import cv2
+import os
 import time
 import re
 import numpy as np
-import mediapipe as mp
 
 from pathlib import Path
 
-from python_engine.src.embedding_config import (
+from .embedding_config import (
     ALIGNMENT_VERSION,
     UNMIRRORED_CROP_MARKER,
 )
+from .local_paths import engine_resource_directory, local_data_directory
+from .mediapipe_runtime import mp
 
 
 class FaceRegistrar:
@@ -70,7 +72,7 @@ class FaceRegistrar:
 
         self.username = username
 
-        root = Path(__file__).resolve().parents[1]
+        root = engine_resource_directory(Path(__file__).resolve().parents[1])
 
         self.model_path = root / "models" / "face_landmarker.task"
 
@@ -79,9 +81,13 @@ class FaceRegistrar:
                 f"Model not found: {self.model_path}"
             )
 
-        self.save_dir = (
-            root / "data" / "registered_faces" / username
-        )
+        data_directory = local_data_directory(root)
+        registered_faces_directory = data_directory / "registered_faces"
+        data_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(data_directory, 0o700)
+        registered_faces_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(registered_faces_directory, 0o700)
+        self.save_dir = registered_faces_directory / username
         self.orientation_marker = self.save_dir / UNMIRRORED_CROP_MARKER
 
         if self.save_dir.exists() and any(self.save_dir.iterdir()):
@@ -89,7 +95,8 @@ class FaceRegistrar:
                 f"User {username} is already registered."
             )
 
-        self.save_dir.mkdir(parents=True, exist_ok=True)
+        self.save_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.save_dir, 0o700)
 
         options = mp.tasks.vision.FaceLandmarkerOptions(
 
@@ -573,11 +580,13 @@ class FaceRegistrar:
         filepath = self.save_dir / filename
 
         if cv2.imwrite(str(filepath), face_crop):
+            os.chmod(filepath, 0o600)
 
             self.orientation_marker.write_text(
                 ALIGNMENT_VERSION,
                 encoding="utf-8",
             )
+            os.chmod(self.orientation_marker, 0o600)
 
             self.pose_counts[pose_index] += 1
 

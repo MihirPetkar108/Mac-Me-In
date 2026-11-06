@@ -10,14 +10,31 @@ from unittest.mock import patch
 
 import numpy as np
 
-from python_engine.src.embedding_config import ALIGNMENT_VERSION, PREPROCESSING_VERSION
-from python_engine.src.face_recognition import (
-    FaceRecognition,
-    aggregate_similarity,
-    face_box_from_landmarks,
-    load_registered_embeddings,
-    validate_embedding_matrix,
-)
+try:
+    from python_engine.src.embedding_config import (
+        ALIGNMENT_VERSION,
+        PREPROCESSING_VERSION,
+    )
+    from python_engine.src.face_recognition import (
+        PassiveLivenessGate,
+        FaceRecognition,
+        aggregate_similarity,
+        face_box_from_landmarks,
+        load_registered_embeddings,
+        validate_embedding_matrix,
+    )
+    import python_engine.src.face_recognition as face_recognition_module
+except ModuleNotFoundError:
+    from src.embedding_config import ALIGNMENT_VERSION, PREPROCESSING_VERSION
+    from src.face_recognition import (
+        PassiveLivenessGate,
+        FaceRecognition,
+        aggregate_similarity,
+        face_box_from_landmarks,
+        load_registered_embeddings,
+        validate_embedding_matrix,
+    )
+    import src.face_recognition as face_recognition_module
 
 
 def _manifest(username, count, embedding_file=None, **overrides):
@@ -83,8 +100,9 @@ class EmbeddingValidationTests(unittest.TestCase):
 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                with patch(
-                    "src.face_recognition.get_model_fingerprint",
+                with patch.object(
+                    face_recognition_module,
+                    "get_model_fingerprint",
                     return_value="test-model-sha256",
                 ):
                     users = load_registered_embeddings(root)
@@ -157,13 +175,16 @@ class SimilarityAndUnknownTests(unittest.TestCase):
         frame = np.zeros((240, 320, 3), dtype=np.uint8)
 
         output = io.StringIO()
-        with patch("src.face_recognition.get_embedding", return_value=self.alice), redirect_stdout(output):
+        with patch.object(
+            face_recognition_module, "get_embedding", return_value=self.alice
+        ), redirect_stdout(output):
             result = recognizer.recognize_frame(frame, timestamp_ms=30)[0]
 
         diagnostic = json.loads(output.getvalue())
         self.assertIsNone(result["username"])
         self.assertEqual(diagnostic["decision"], "Unknown")
-        self.assertEqual(diagnostic["reason"], "confidence threshold is uncalibrated")
+        self.assertTrue(diagnostic["reason"].startswith("passive liveness pending:"))
+        self.assertFalse(diagnostic["liveness_passed"])
         self.assertEqual(diagnostic["subject_label"], "Mihir")
         self.assertEqual(set(diagnostic["scores"]), {"Alice", "Bob"})
         self.assertEqual(diagnostic["best_candidate"]["username"], "Alice")
@@ -209,13 +230,19 @@ class FrameCoordinateTests(unittest.TestCase):
 
         frame = np.zeros((240, 320, 3), dtype=np.uint8)
         before = frame.copy()
-        with patch("src.face_recognition.get_embedding", return_value=np.eye(1, 512, dtype=np.float32)[0]) as get_embedding:
+        with patch.object(
+            face_recognition_module,
+            "get_embedding",
+            return_value=np.eye(1, 512, dtype=np.float32)[0],
+        ) as get_embedding:
             results = recognizer.recognize_frame(frame, timestamp_ms=10)
 
         self.assertIs(get_embedding.call_args.args[0], frame)
         np.testing.assert_array_equal(frame, before)
         self.assertEqual(results[0]["box"], (44, 0, 211, 217))
-        self.assertEqual(results[0]["username"], "Alice")
+        self.assertIsNone(results[0]["username"])
+        self.assertEqual(results[0]["best_candidate"][0], "Alice")
+        self.assertIn("passive liveness pending", results[0]["reason"])
 
     def test_no_face_frame_returns_empty_results(self):
         recognizer = FaceRecognition.__new__(FaceRecognition)
@@ -247,13 +274,102 @@ class FrameCoordinateTests(unittest.TestCase):
         recognizer.minimum_margin = 0.1
 
         frame = np.zeros((240, 320, 3), dtype=np.uint8)
-        with patch(
-            "src.face_recognition.get_embedding",
+        with patch.object(
+            face_recognition_module,
+            "get_embedding",
             side_effect=(alice, bob),
         ):
             results = recognizer.recognize_frame(frame, timestamp_ms=20)
 
-        self.assertEqual([result["username"] for result in results], ["Alice", "Bob"])
+        self.assertEqual([result["username"] for result in results], [None, None])
+        self.assertEqual(
+            [result["best_candidate"][0] for result in results],
+            ["Alice", "Bob"],
+        )
+
+
+class PassiveLivenessTests(unittest.TestCase):
+    @staticmethod
+    def _scores(blink_left, blink_right):
+        return {
+            "eyeBlinkLeft": blink_left,
+            "eyeBlinkRight": blink_right,
+        }
+
+    def test_static_open_eyes_never_pass_liveness(self):
+        gate = PassiveLivenessGate()
+        for now in range(20):
+            self.assertFalse(
+                gate.update(self._scores(0.05, 0.08), now=float(now))
+            )
+
+    def test_natural_blink_passes_without_prompt(self):
+        gate = PassiveLivenessGate()
+        self.assertFalse(gate.update(self._scores(0.05, 0.08), now=0.0))
+        self.assertFalse(gate.update(self._scores(0.9, 0.85), now=0.1))
+        self.assertTrue(gate.update(self._scores(0.04, 0.06), now=0.2))
+        self.assertEqual(gate.prompt, "Liveness passed")
+
+    def test_natural_head_turn_passes_without_blink(self):
+        gate = PassiveLivenessGate()
+        self.assertFalse(gate.update({}, yaw_proxy=0.50, now=0.0))
+        self.assertTrue(gate.update({}, yaw_proxy=0.58, now=0.3))
+
+    def test_stable_face_with_no_blink_or_head_turn_stays_pending(self):
+        gate = PassiveLivenessGate()
+        for now in range(20):
+            self.assertFalse(
+                gate.update(self._scores(0.05, 0.08), yaw_proxy=0.5, now=float(now))
+            )
+
+    def test_recognizes_matching_face_only_after_liveness_challenge(self):
+        landmarks = [
+            SimpleNamespace(x=0.2, y=0.1),
+            SimpleNamespace(x=0.6, y=0.8),
+        ]
+        sequence = iter((
+            self._scores(0.05, 0.08),
+            self._scores(0.9, 0.85),
+            self._scores(0.04, 0.06),
+        ))
+
+        def detect_for_video(image, timestamp):
+            scores = next(sequence)
+            categories = [
+                SimpleNamespace(category_name=name, score=value)
+                for name, value in scores.items()
+            ]
+            return SimpleNamespace(
+                face_landmarks=[landmarks],
+                face_blendshapes=[categories],
+            )
+
+        recognizer = FaceRecognition.__new__(FaceRecognition)
+        recognizer.landmarker = SimpleNamespace(detect_for_video=detect_for_video)
+        recognizer.last_timestamp_ms = -1
+        recognizer.registered_users = {
+            "Alice": np.stack((np.eye(1, 512, dtype=np.float32)[0],))
+        }
+        recognizer.top_k = 1
+        recognizer.similarity_threshold = 0.8
+        recognizer.minimum_margin = 0.1
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+        with patch.object(
+            face_recognition_module,
+            "get_embedding",
+            return_value=np.eye(1, 512, dtype=np.float32)[0],
+        ):
+            results = [
+                recognizer.recognize_frame(frame, timestamp_ms=frame_time)[0]
+                for frame_time in (10, 20, 30)
+            ]
+
+        self.assertEqual(
+            [result["username"] for result in results],
+            [None, None, "Alice"],
+        )
+        self.assertTrue(results[-1]["liveness_passed"])
 
 
 if __name__ == "__main__":
