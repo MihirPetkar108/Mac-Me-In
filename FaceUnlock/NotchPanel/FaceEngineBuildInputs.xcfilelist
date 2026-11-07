@@ -1,0 +1,10 @@
+$(PROJECT_DIR)/../../python_engine/face_engine_cli.py
+$(PROJECT_DIR)/../../python_engine/main.py
+$(PROJECT_DIR)/../../python_engine/register_face.py
+$(PROJECT_DIR)/../../python_engine/generate_embeddings.py
+$(PROJECT_DIR)/../../python_engine/requirements.txt
+$(PROJECT_DIR)/../../python_engine/requirements-build.txt
+$(PROJECT_DIR)/../../python_engine/src
+$(PROJECT_DIR)/../../python_engine/models
+$(PROJECT_DIR)/../../python_engine/tools/build_macos_engine.sh
+$(PROJECT_DIR)/../../python_engine/venv
