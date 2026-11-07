@@ -38,7 +38,7 @@ fingerprint_tmp="$build_root/fingerprint-inputs.txt"
         "$engine_root/tools/build_macos_engine.sh" \
         "$engine_root/tools/face_engine.entitlements.plist" \
         "$engine_root/models/arcface.onnx" \
-        "$engine_root/models/face_landmarker.task"
+        "$engine_root/src/vision_registration.py"
 } > "$fingerprint_tmp"
 fingerprint="$(shasum -a 256 "$fingerprint_tmp" | awk '{print $1}')"
 
@@ -63,6 +63,7 @@ PYINSTALLER_CONFIG_DIR="$build_root/config" PYTHONDONTWRITEBYTECODE=1 "$python" 
     --codesign-identity "$codesign_identity" \
     --osx-entitlements-file "$engine_root/tools/face_engine.entitlements.plist" \
     --exclude-module matplotlib \
+    --exclude-module mediapipe \
     --add-data "$engine_root/models:models" \
     "$engine_root/face_engine_cli.py"
 

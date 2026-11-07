@@ -6,7 +6,7 @@ import time
 _MODULE_IMPORT_STARTED = time.perf_counter()
 
 
-def main(frame_stream=None, status_callback=None, native_vision=False):
+def main(frame_stream=None, status_callback=None):
     startup_started = time.perf_counter()
     if __package__:
         from .src.face_recognition import FaceRecognition, RecognitionError
@@ -28,7 +28,7 @@ def main(frame_stream=None, status_callback=None, native_vision=False):
 
     try:
         with FaceRecognition(status_callback=status_callback) as recognizer:
-            recognizer.run(frame_stream=frame_stream, native_vision=native_vision)
+            recognizer.run(frame_stream=frame_stream)
     except RecognitionError as error:
         print(
             json.dumps({"event": "engine_error", "message": str(error)}),

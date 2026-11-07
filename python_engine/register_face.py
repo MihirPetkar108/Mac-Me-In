@@ -1,17 +1,12 @@
-"""Run guided face registration, then generate that user's embeddings."""
+"""Consume native camera frames for guided local face registration."""
 
 import argparse
 import json
 
 if __package__:
-    from .generate_embeddings import (
-        EmbeddingGenerationError,
-        generate_user_embeddings,
-    )
-    from .src.face_registration import FaceRegistrar
+    from .src.vision_registration import run_vision_registration
 else:
-    from generate_embeddings import EmbeddingGenerationError, generate_user_embeddings
-    from src.face_registration import FaceRegistrar
+    from src.vision_registration import run_vision_registration
 
 
 def main():
@@ -23,47 +18,20 @@ def main():
         nargs="?",
         help="Username (prompted for if omitted).",
     )
+    parser.add_argument(
+        "--frame-stream",
+        action="store_true",
+        help="Read AVFoundation/Vision frames from standard input.",
+    )
     args = parser.parse_args()
     username = args.username or input("Username: ").strip()
 
     try:
-        print(
-            json.dumps({"event": "registration_status", "phase": "capture_started"}),
-            flush=True,
-        )
-        registrar = FaceRegistrar(username)
-        registrar.register()
-        expected_images = len(registrar.POSES) * registrar.IMAGES_PER_POSE
-        captured_images = sum(registrar.pose_counts)
-        if captured_images != expected_images:
-            print(
-                json.dumps({
-                    "event": "registration_status",
-                    "phase": "error",
-                    "message": f"Registration incomplete ({captured_images}/{expected_images} images).",
-                }),
-                flush=True,
-            )
-            print(
-                f"Registration incomplete ({captured_images}/{expected_images} images); "
-                "embeddings were not generated."
-            )
-            return 1
-
-        print(
-            json.dumps({"event": "registration_status", "phase": "capture_complete"}),
-            flush=True,
-        )
-        print(
-            json.dumps({"event": "registration_status", "phase": "embedding_generation"}),
-            flush=True,
-        )
-        generate_user_embeddings(username)
-        print(
-            json.dumps({"event": "registration_status", "phase": "complete"}),
-            flush=True,
-        )
-    except (ValueError, FileExistsError, FileNotFoundError) as error:
+        if not args.frame_stream:
+            parser.error("--frame-stream is required; camera capture is provided by the Mac app.")
+        print(json.dumps({"event": "registration_status", "phase": "capture_started"}), flush=True)
+        return run_vision_registration(username, __import__("sys").stdin.buffer)
+    except (ValueError, FileExistsError, FileNotFoundError, OSError, RuntimeError) as error:
         print(
             json.dumps({
                 "event": "registration_status",
@@ -73,17 +41,6 @@ def main():
             flush=True,
         )
         print(f"[REGISTRATION ERROR] {error}")
-        return 1
-    except EmbeddingGenerationError as error:
-        print(
-            json.dumps({
-                "event": "registration_status",
-                "phase": "error",
-                "message": str(error),
-            }),
-            flush=True,
-        )
-        print(f"[EMBEDDING ERROR] Registration completed, but embeddings failed: {error}")
         return 1
     except Exception as error:
         print(

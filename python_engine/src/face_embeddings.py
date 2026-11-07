@@ -13,9 +13,6 @@ MODEL_PATH = PROJECT_ROOT / "models" / "arcface.onnx"
 
 INPUT_SIZE = (112, 112)
 
-# Five-point facial landmark indices from MediaPipe Face Mesh
-LANDMARK_INDICES = [33, 263, 1, 61, 291]
-
 # Standard ArcFace five-point reference coordinates
 ARC_FACE_TEMPLATE = np.array([
     [38.2946, 51.6963],
@@ -76,28 +73,19 @@ def load_model():
     return session
 
 
-def align_face(image, landmarks=None, source_points=None):
+def align_face(image, source_points=None):
 
     """
     Align face using five facial landmarks.
 
-    landmarks: MediaPipe Face Landmarker landmarks
+    source_points: five (x, y) points in source-image pixel coordinates
     """
 
-    h, w = image.shape[:2]
-
     if source_points is None:
-        if landmarks is None:
-            raise ValueError("Face landmarks are required for ArcFace alignment.")
-        # Keep the existing MediaPipe landmark mapping for enrollment and fallback.
-        source_points = np.array([
-            [landmarks[index].x * w, landmarks[index].y * h]
-            for index in LANDMARK_INDICES
-        ], dtype=np.float32)
-    else:
-        source_points = np.asarray(source_points, dtype=np.float32)
-        if source_points.shape != (5, 2) or not np.all(np.isfinite(source_points)):
-            raise ValueError("source_points must contain five finite (x, y) points.")
+        raise ValueError("Five source_points are required for ArcFace alignment.")
+    source_points = np.asarray(source_points, dtype=np.float32)
+    if source_points.shape != (5, 2) or not np.all(np.isfinite(source_points)):
+        raise ValueError("source_points must contain five finite (x, y) points.")
 
     # Calculate transformation matrix
     transformation_matrix, _ = cv2.estimateAffinePartial2D(
@@ -171,13 +159,13 @@ def normalize_embedding(embedding):
     return embedding / norm
 
 
-def get_embedding(face_image, landmarks=None, source_points=None):
+def get_embedding(face_image, source_points=None):
 
     """
     Generate ArcFace embedding for a face.
 
     face_image: BGR image
-    landmarks: MediaPipe facial landmarks (optional)
+    source_points: optional five-point Vision landmarks in image pixel coordinates
     """
 
     global session
@@ -187,13 +175,8 @@ def get_embedding(face_image, landmarks=None, source_points=None):
         load_model()
 
     # Align face if landmarks are provided
-    if landmarks is not None or source_points is not None:
-
-        face_image = align_face(
-            face_image,
-            landmarks,
-            source_points=source_points,
-        )
+    if source_points is not None:
+        face_image = align_face(face_image, source_points=source_points)
 
     # Preprocess image
     processed_face = preprocess_face(face_image)

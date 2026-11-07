@@ -19,6 +19,8 @@ def main():
 
     command = sys.argv.pop(1)
     if command == "register":
+        if os.environ.get("MAC_ME_FRAME_STREAM") == "1":
+            sys.argv.append("--frame-stream")
         import register_face as registration_app
 
         return registration_app.main()
@@ -54,7 +56,6 @@ def main():
         return recognition_app.main(
             frame_stream=frame_stream,
             status_callback=status_callback,
-            native_vision=os.environ.get("MAC_ME_NATIVE_VISION") == "1",
         )
 
     raise SystemExit("Unknown FaceEngine command. Use recognize or register.")
