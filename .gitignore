@@ -1,19 +1,28 @@
-# Virtual Environment
+# Generated files
+.build/
+build/
+dist/
+DerivedData/
 venv/
 .venv/
-
-# Registered Users Data
-data/*
-
-# Python cache
 __pycache__/
-*.pyc
+*.py[cod]
 
-# Environment variables
+# Personal and biometric data
+data/
+diagnostics/
 .env
+.env.*
+!.env.example
 
-# IDE
-.vscode/
+# Signing secrets
+*.p12
+*.pfx
+*.key
+*.mobileprovision
 
-# OS files
+# Local editor state
 .DS_Store
+xcuserdata/
+*.xcuserstate
+.vscode/
