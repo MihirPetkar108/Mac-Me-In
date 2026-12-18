@@ -23,6 +23,15 @@ def main():
         action="store_true",
         help="Read AVFoundation/Vision frames from standard input.",
     )
+    parser.add_argument(
+        "--replace",
+        action="store_true",
+        help="Replace an existing identity after a successful recapture.",
+    )
+    parser.add_argument(
+        "--display-name",
+        help="Name shown for this profile; the positional username is its unique profile ID.",
+    )
     args = parser.parse_args()
     username = args.username or input("Username: ").strip()
 
@@ -30,7 +39,12 @@ def main():
         if not args.frame_stream:
             parser.error("--frame-stream is required; camera capture is provided by the Mac app.")
         print(json.dumps({"event": "registration_status", "phase": "capture_started"}), flush=True)
-        return run_vision_registration(username, __import__("sys").stdin.buffer)
+        return run_vision_registration(
+            username,
+            __import__("sys").stdin.buffer,
+            replace_existing=args.replace,
+            display_name=args.display_name,
+        )
     except (ValueError, FileExistsError, FileNotFoundError, OSError, RuntimeError) as error:
         print(
             json.dumps({

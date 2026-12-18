@@ -32,6 +32,8 @@ EMBEDDING_SIZE = 512
 # Keep these configurable and recalibrate with more genuine/impostor sessions.
 DEFAULT_SIMILARITY_THRESHOLD = 0.65
 DEFAULT_MINIMUM_MARGIN = 0.10
+LIVENESS_POSE_CHANGE_THRESHOLD = 0.12
+LIVENESS_POSE_TIMEOUT_SECONDS = 5.0
 _THRESHOLD_UNSET = object()
 ROW_NORM_TOLERANCE = 1e-3
 
@@ -141,6 +143,59 @@ class RecognitionMatch:
     reason: str
 
 
+class LivenessVerifier:
+    """Require a small, time-bounded head-pose change before accepting a match."""
+
+    def __init__(
+        self,
+        pose_change_threshold=LIVENESS_POSE_CHANGE_THRESHOLD,
+        timeout_seconds=LIVENESS_POSE_TIMEOUT_SECONDS,
+    ):
+        self.pose_change_threshold = pose_change_threshold
+        self.timeout_seconds = timeout_seconds
+        self.reset()
+
+    def reset(self):
+        self.candidate_username = None
+        self.initial_pose = None
+        self.started_at = None
+        self.verified_username = None
+
+    def observe(self, username, face, now=None):
+        now = time.monotonic() if now is None else now
+        if (
+            not username
+            or not face
+            or not face.get("pose_valid", False)
+        ):
+            self.reset()
+            return False
+
+        if self.verified_username == username:
+            return True
+
+        yaw = float(face["yaw"])
+        pitch = float(face["pitch"])
+        if (
+            self.candidate_username != username
+            or self.started_at is None
+            or now - self.started_at > self.timeout_seconds
+        ):
+            self.candidate_username = username
+            self.initial_pose = (yaw, pitch)
+            self.started_at = now
+            return False
+
+        initial_yaw, initial_pitch = self.initial_pose
+        if (
+            abs(yaw - initial_yaw) >= self.pose_change_threshold
+            or abs(pitch - initial_pitch) >= self.pose_change_threshold
+        ):
+            self.verified_username = username
+            return True
+        return False
+
+
 def validate_embedding_matrix(embeddings, source="embeddings"):
     """Validate a stored (N, 512) matrix and return float32 values."""
     matrix = np.asarray(embeddings, dtype=np.float32)
@@ -158,7 +213,7 @@ def validate_embedding_matrix(embeddings, source="embeddings"):
     return matrix
 
 
-def load_registered_embeddings(embeddings_dir=EMBEDDINGS_DIR):
+def load_registered_embeddings(embeddings_dir=EMBEDDINGS_DIR, display_names=None):
     """Load only complete, current-version user arrays named by JSON manifests."""
     embeddings_dir = Path(embeddings_dir)
     users = {}
@@ -199,6 +254,8 @@ def load_registered_embeddings(embeddings_dir=EMBEDDINGS_DIR):
         if metadata.get("status") != "complete":
             warnings.warn(f"Skipping {username}: metadata status is not complete.")
             continue
+        if metadata.get("enabled", True) is not True:
+            continue
         if metadata.get("alignment_version") != ALIGNMENT_VERSION:
             warnings.warn(f"Skipping {username}: alignment version is stale or missing.")
             continue
@@ -235,6 +292,9 @@ def load_registered_embeddings(embeddings_dir=EMBEDDINGS_DIR):
             continue
 
         users[username] = matrix
+        if display_names is not None:
+            display_name = metadata.get("display_name")
+            display_names[username] = display_name if isinstance(display_name, str) else username
 
     return users
 
@@ -279,10 +339,13 @@ def _environment_threshold(name, explicit_value, default_value=None):
     return value
 
 
-def _environment_bool(name, explicit_value):
+def _environment_bool(name, explicit_value, default_value=False):
     if explicit_value is not None:
         return bool(explicit_value)
-    value = os.getenv(name, "").strip().lower()
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default_value
+    value = raw_value.strip().lower()
     if value in {"1", "true", "yes", "on"}:
         return True
     if value in {"", "0", "false", "no", "off"}:
@@ -339,13 +402,23 @@ class FaceRecognition:
             minimum_margin,
             DEFAULT_MINIMUM_MARGIN,
         )
+        self.liveness_detection = _environment_bool(
+            "MAC_ME_LIVENESS_DETECTION",
+            None,
+            default_value=True,
+        )
+        self.liveness_verifier = LivenessVerifier()
         if self.similarity_threshold is not None and not -1 <= self.similarity_threshold <= 1:
             raise RecognitionError("Similarity threshold must be between -1 and 1.")
         if self.minimum_margin is not None and not 0 <= self.minimum_margin <= 2:
             raise RecognitionError("Minimum margin must be between 0 and 2.")
 
         embedding_validation_started = time.perf_counter()
-        self.registered_users = load_registered_embeddings(embeddings_dir)
+        self.registered_display_names = {}
+        self.registered_users = load_registered_embeddings(
+            embeddings_dir,
+            display_names=self.registered_display_names,
+        )
         self._log_startup_timing("Registered embedding validation", embedding_validation_started)
         if not self.registered_users:
             raise RecognitionError(
@@ -432,7 +505,14 @@ class FaceRecognition:
                 )
                 recognition = {
                     "box": box,
+                    "yaw": face.get("yaw", 0.0),
+                    "pitch": face.get("pitch", 0.0),
+                    "pose_valid": face.get("pose_valid", False),
                     "username": match.username,
+                    "display_name": (
+                        self.registered_display_names.get(match.username, match.username)
+                        if match.username else None
+                    ),
                     "similarity": match.similarity,
                     "margin": match.margin,
                     "scores": match.scores,
@@ -446,6 +526,7 @@ class FaceRecognition:
                 recognition = {
                     "box": box,
                     "username": None,
+                    "display_name": None,
                     "similarity": None,
                     "margin": None,
                     "scores": {},
@@ -509,6 +590,7 @@ class FaceRecognition:
             processed_frames = 0
             cpu_started = time.process_time()
             for frame, vision_faces in frames:
+                liveness_pending = False
                 started = time.perf_counter()
                 recognitions = self.recognize_frame(frame, vision_faces)
                 elapsed_ms = (time.perf_counter() - started) * 1000
@@ -542,6 +624,30 @@ class FaceRecognition:
                     ),
                     None,
                 )
+                if self.liveness_detection:
+                    if len(recognitions) == 1 and current_verified_username:
+                        live = self.liveness_verifier.observe(
+                            current_verified_username,
+                            recognitions[0],
+                        )
+                        liveness_pending = not live
+                        if not live:
+                            current_verified_username = None
+                    else:
+                        self.liveness_verifier.reset()
+                # One compact status sample per frame supports the Swift
+                # consecutive face-match check. No frame pixels or password
+                # data enter this event.
+                print(json.dumps({
+                    "event": "recognition_sample",
+                    "username": current_verified_username,
+                    "display_name": (
+                        recognitions[0].get("display_name")
+                        if len(recognitions) == 1 and current_verified_username else None
+                    ),
+                    "face_count": len(recognitions),
+                    "liveness_pending": liveness_pending,
+                }), flush=True)
                 if current_verified_username != verified_username:
                     verified_username = current_verified_username
                     print(

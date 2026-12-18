@@ -29,7 +29,9 @@ final class RegistrationViewModel: ObservableObject {
     @Published var isCameraReady = false
     @Published var previewSession: AVCaptureSession?
 
-    private let onFinished: () -> Void
+    private let onFinished: (String) -> Void
+    private let replacesExistingIdentity: Bool
+    private var profileID: String?
     private var process: Process?
     private var outputPipe: Pipe?
     private var outputBuffer = Data()
@@ -37,8 +39,26 @@ final class RegistrationViewModel: ObservableObject {
     private var camera: BackgroundCameraCapture?
     private var completionTransitionWorkItem: DispatchWorkItem?
 
-    init(onFinished: @escaping () -> Void) {
+    init(
+        username: String = "",
+        profileID: String? = nil,
+        replacesExistingIdentity: Bool = false,
+        onFinished: @escaping (String) -> Void
+    ) {
+        self.username = username
+        self.profileID = profileID
+        self.replacesExistingIdentity = replacesExistingIdentity
         self.onFinished = onFinished
+    }
+
+    var registrationTitle: String {
+        replacesExistingIdentity ? "Recapture face profile" : "Set up face recognition"
+    }
+
+    var registrationDescription: String {
+        replacesExistingIdentity
+            ? "Capture this identity again to replace its existing face profile."
+            : "Create a local profile to get started."
     }
 
     var isUsernameValid: Bool {
@@ -51,26 +71,25 @@ final class RegistrationViewModel: ObservableObject {
             return
         }
         errorMessage = nil
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        let authorization = MacPermissions.cameraAuthorizationStatus
+        switch authorization {
         case .authorized:
             startRegistration()
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if granted {
-                        self.startRegistration()
-                    } else {
-                        self.status = "Camera permission is required to register a face."
-                        self.errorMessage = "Camera access is needed to capture your face. You can enable it in System Settings > Privacy & Security > Camera."
-                    }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if await MacPermissions.requestCameraAccess() {
+                    self.startRegistration()
+                } else {
+                    self.status = "Camera permission is required to register a face."
+                    self.errorMessage = MacPermissions.cameraPermissionGuidance(for: MacPermissions.cameraAuthorizationStatus)
                 }
             }
         case .denied, .restricted:
             status = "Camera permission is required to register a face."
-            errorMessage = "Camera access is disabled. Enable Mac-Me-In in System Settings > Privacy & Security > Camera, then return here."
+            errorMessage = MacPermissions.cameraPermissionGuidance(for: authorization)
         @unknown default:
-            errorMessage = "macOS could not determine camera permission status."
+            errorMessage = MacPermissions.cameraPermissionGuidance(for: authorization)
         }
     }
 
@@ -82,11 +101,18 @@ final class RegistrationViewModel: ObservableObject {
                 return
             }
 
+            let profileID = self.profileID
+                ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            self.profileID = profileID
+
             let process = Process()
             let inputPipe = Pipe()
             let outputPipe = Pipe()
             process.executableURL = FaceEngineBundle.executableURL
-            process.arguments = ["register", username]
+            process.arguments = ["register", profileID, "--display-name", username]
+            if replacesExistingIdentity {
+                process.arguments?.append("--replace")
+            }
             process.currentDirectoryURL = FaceEngineBundle.directoryURL
             process.standardInput = inputPipe
             process.standardOutput = outputPipe
@@ -137,7 +163,10 @@ final class RegistrationViewModel: ObservableObject {
             completionTransitionWorkItem = nil
             errorMessage = nil
 
-            let camera = BackgroundCameraCapture(detectEveryFrame: true)
+            let camera = BackgroundCameraCapture(
+                detectEveryFrame: true,
+                deviceUniqueID: CameraDeviceSettings.activeCameraDeviceUniqueID()
+            )
             camera.onReady = { [weak self] in
                 Task { @MainActor in
                     self?.isCameraReady = true
@@ -156,11 +185,11 @@ final class RegistrationViewModel: ObservableObject {
     }
 
     func finishSetup() {
-        guard LocalFaceStore.hasCompletedEnrollment() else {
+        guard let profileID, LocalFaceStore.hasCompletedEnrollment(for: profileID) else {
             errorMessage = "Registration data is incomplete. Please finish the guided capture first."
             return
         }
-        onFinished()
+        onFinished(profileID)
     }
 
     func cancelRegistration() {
@@ -271,7 +300,7 @@ final class RegistrationViewModel: ObservableObject {
         self.process = nil
         isRunning = false
 
-        if exitCode == 0 && LocalFaceStore.hasCompletedEnrollment() {
+        if let profileID, exitCode == 0 && LocalFaceStore.hasCompletedEnrollment(for: profileID) {
             // The successful enrollment manifest is written only after all
             // nine pose captures complete. Keep the full eight-direction dial
             // visible for one second before advancing to the completion view.

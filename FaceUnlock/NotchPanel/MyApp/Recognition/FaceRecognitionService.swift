@@ -1,14 +1,24 @@
 import AVFoundation
 import Darwin
 import Foundation
+import OSLog
+
+struct FaceMatchSample {
+    let username: String?
+    let displayName: String?
+    let faceCount: Int
+    let livenessPending: Bool
+}
 
 /// Owns one background camera session and one long-lived Python recognition process.
 final class FaceRecognitionService {
+    private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Mac-Me-In", category: "FaceRecognition")
 
     private var process: Process?
     private var inputPipe: Pipe?
     private var outputPipe: Pipe?
     private var outputBuffer = Data()
+    private let inputPipeWriteLock = NSLock()
     private var lastFrameSentAt: DispatchTime?
     private var roundTripFrameCount = 0
     private var roundTripMilliseconds = 0.0
@@ -21,39 +31,47 @@ final class FaceRecognitionService {
     private var didCameraBecomeReady = false
     private var didStart = false
     private var isStopping = false
+    private var hasFinishedStopping = false
+    private var stopCompletions: [() -> Void] = []
 
     var onRecognitionChange: ((String?) -> Void)?
+    var onRecognitionSample: ((FaceMatchSample) -> Void)?
     var onStatusChange: ((String) -> Void)?
     var onError: ((String) -> Void)?
+    var onPermissionUnavailable: ((String) -> Void)?
+    var onCameraReady: (() -> Void)?
 
     func start() {
         guard !didStart else { return }
         didStart = true
+        Self.logger.info("Face recognition service start requested")
         publishStatus("Initializing")
 
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        let authorization = AVCaptureDevice.authorizationStatus(for: .video)
+        Self.logger.info("Camera authorization before recognition: \(MacPermissions.cameraStatusName(authorization), privacy: .public)")
+        switch authorization {
         case .authorized:
             launchRecognizerAndCamera()
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    if granted {
-                        self.launchRecognizerAndCamera()
-                    } else {
-                        self.fail("Camera permission was denied. Enable access in System Settings > Privacy & Security > Camera.")
-                    }
-                }
-            }
-        case .denied, .restricted:
-            fail("Camera access is disabled. Enable Mac-Me-In in System Settings > Privacy & Security > Camera.")
+            Self.logger.error("Camera is notDetermined; refusing to request permission during a face scan")
+            fail("Camera permission hasn’t been requested. Unlock your Mac and allow Camera access in Face Unlock setup.", permissionUnavailable: true)
+        case .denied:
+            Self.logger.error("Camera authorization is denied")
+            fail("Camera access is denied. Unlock your Mac, then enable Mac Me In in System Settings → Privacy & Security → Camera.", permissionUnavailable: true)
+        case .restricted:
+            Self.logger.error("Camera authorization is restricted")
+            fail("Camera access is restricted by macOS or device management. Unlock your Mac and remove the restriction before using Face Unlock.", permissionUnavailable: true)
         @unknown default:
-            fail("macOS could not determine camera authorization.")
+            Self.logger.error("Camera authorization has an unknown state: \(authorization.rawValue, privacy: .public)")
+            fail("macOS returned an unknown Camera permission state. Unlock your Mac and check Face Unlock setup.", permissionUnavailable: true)
         }
     }
 
     private func launchRecognizerAndCamera() {
         guard process?.isRunning != true else { return }
+        // A camera frame can race with engine shutdown. Treat a closed pipe as
+        // a write error instead of allowing SIGPIPE to terminate this app.
+        _ = signal(SIGPIPE, SIG_IGN)
         guard FaceEngineBundle.isAvailable else {
             fail("The bundled face engine is missing. Rebuild the app in Xcode.")
             return
@@ -70,6 +88,14 @@ final class FaceRecognitionService {
         var environment = ProcessInfo.processInfo.environment
         environment["MAC_ME_DATA_DIR"] = LocalFaceStore.dataDirectory.path
         environment["MAC_ME_FRAME_STREAM"] = "1"
+        environment["MAC_ME_SIMILARITY_THRESHOLD"] = String(
+            format: "%.2f",
+            AppSettings.matchConfidenceThreshold()
+        )
+        environment["MAC_ME_LIVENESS_DETECTION"] = AppSettings.bool(
+            AppSettings.livenessDetection,
+            default: true
+        ) ? "1" : "0"
         environment["PYTHONUNBUFFERED"] = "1"
         process.environment = environment
         process.standardInput = inputPipe
@@ -95,6 +121,7 @@ final class FaceRecognitionService {
         launchTime = .now()
         do {
             try process.run()
+            Self.logger.info("Bundled ArcFace recognition process started")
         } catch {
             outputPipe.fileHandleForReading.readabilityHandler = nil
             fail("Could not start the bundled face engine: \(error.localizedDescription)")
@@ -104,16 +131,26 @@ final class FaceRecognitionService {
         self.inputPipe = inputPipe
         self.outputPipe = outputPipe
 
-        let camera = BackgroundCameraCapture()
+        // Capture is active only during the confirmed locked-screen scan; each
+        // frame is sent through the existing Vision and ArcFace pipeline.
+        let camera = BackgroundCameraCapture(
+            detectEveryFrame: true,
+            deviceUniqueID: CameraDeviceSettings.activeCameraDeviceUniqueID()
+        )
         cameraStartTime = .now()
         camera.onFailure = { [weak self] message in self?.fail(message) }
+        camera.onPermissionFailure = { [weak self] message in
+            self?.fail(message, permissionUnavailable: true)
+        }
         camera.onReady = { [weak self] in
             guard let self else { return }
+            Self.logger.info("Camera frame source is ready")
             if let cameraStartTime = self.cameraStartTime {
                 let elapsed = Double(DispatchTime.now().uptimeNanoseconds - cameraStartTime.uptimeNanoseconds) / 1_000_000
                 fputs(String(format: "[Startup] Camera initialization: %.1f ms\n", elapsed), stderr)
             }
             self.didCameraBecomeReady = true
+            DispatchQueue.main.async { [weak self] in self?.onCameraReady?() }
             if self.didReportEngineReady {
                 self.publishStatus("Ready")
             }
@@ -185,6 +222,14 @@ final class FaceRecognitionService {
         case "recognition_status":
             let username = (event["username"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             onRecognitionChange?(username)
+        case "recognition_sample":
+            let sample = FaceMatchSample(
+                username: (event["username"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                displayName: event["display_name"] as? String,
+                faceCount: event["face_count"] as? Int ?? 0,
+                livenessPending: event["liveness_pending"] as? Bool ?? false
+            )
+            DispatchQueue.main.async { [weak self] in self?.onRecognitionSample?(sample) }
         case "frame_processed":
             frameTimingLock.lock()
             let lastFrameSentAt = self.lastFrameSentAt
@@ -206,11 +251,6 @@ final class FaceRecognitionService {
     }
 
     private func send(_ frame: CapturedRecognitionFrame) {
-        guard let inputPipe else {
-            fail("The camera produced an invalid frame.")
-            return
-        }
-
         let metadata: Data
         do {
             metadata = try JSONSerialization.data(withJSONObject: [
@@ -235,12 +275,19 @@ final class FaceRecognitionService {
         }
 
         var packetLength = UInt32(packet.count).bigEndian
-        var header = Data()
-        withUnsafeBytes(of: &packetLength) { header.append(contentsOf: $0) }
+        var framedPacket = Data()
+        withUnsafeBytes(of: &packetLength) { framedPacket.append(contentsOf: $0) }
+        framedPacket.append(packet)
+
+        inputPipeWriteLock.lock()
+        defer { inputPipeWriteLock.unlock() }
+        guard !isStopping, let inputPipe else { return }
         do {
-            try inputPipe.fileHandleForWriting.write(contentsOf: header)
-            try inputPipe.fileHandleForWriting.write(contentsOf: packet)
+            // Serialize full-frame writes with shutdown, so stop() cannot
+            // close the pipe between a frame header and its payload.
+            try inputPipe.fileHandleForWriting.write(contentsOf: framedPacket)
         } catch {
+            guard !isStopping else { return }
             DispatchQueue.main.async { [weak self] in
                 self?.fail("Could not send a camera frame to the local engine: \(error.localizedDescription)")
             }
@@ -260,28 +307,79 @@ final class FaceRecognitionService {
         fputs(String(format: "[Performance] App CPU time: %.2f s, peak memory: %.1f MB\n", cpuSeconds, memoryMB), stderr)
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, permissionUnavailable: Bool = false) {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isStopping else { return }
-            self.onError?(message)
+            if permissionUnavailable {
+                self.onPermissionUnavailable?(message)
+            } else {
+                self.onError?(message)
+            }
             self.stop()
         }
     }
 
-    func stop() {
-        guard !isStopping else { return }
+    func stop(completion: (() -> Void)? = nil) {
+        let timestamp = String(format: "%.3f", Date().timeIntervalSince1970)
+        if let completion {
+            if hasFinishedStopping {
+                DispatchQueue.main.async(execute: completion)
+                return
+            }
+            stopCompletions.append(completion)
+        }
+        inputPipeWriteLock.lock()
+        guard !isStopping else {
+            inputPipeWriteLock.unlock()
+            return
+        }
         isStopping = true
-        camera?.stop()
+        let inputPipeToClose = inputPipe
+        inputPipe = nil
+        inputPipeWriteLock.unlock()
+        Self.logger.info("[\(timestamp, privacy: .public)] Recognition service teardown started")
+        let group = DispatchGroup()
+
+        if let camera {
+            group.enter()
+            camera.stop {
+                Self.logger.info("Camera teardown acknowledged by AVFoundation")
+                group.leave()
+            }
+        } else {
+            Self.logger.info("Recognition teardown has no active camera session")
+        }
         camera = nil
 
-        if let inputPipe {
-            inputPipe.fileHandleForWriting.closeFile()
-        }
-        if let process, process.isRunning {
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) { [weak process] in
-                if process?.isRunning == true { process?.terminate() }
+        inputPipeToClose?.fileHandleForWriting.closeFile()
+        if let process {
+            self.process = nil
+            if process.isRunning {
+                group.enter()
+                process.terminate()
+                DispatchQueue.global(qos: .utility).async {
+                    process.waitUntilExit()
+                    Self.logger.info("ArcFace process termination acknowledged; status: \(process.terminationStatus, privacy: .public)")
+                    group.leave()
+                }
+            } else {
+                Self.logger.info("ArcFace process had already exited")
             }
+        } else {
+            Self.logger.info("Recognition teardown has no active ArcFace process")
         }
         outputPipe?.fileHandleForReading.readabilityHandler = nil
+        outputPipe = nil
+
+        // Keep the service alive until both camera teardown and engine exit
+        // have acknowledged completion. The coordinator drops its reference
+        // immediately after requesting stop.
+        group.notify(queue: .main) { [self] in
+            self.hasFinishedStopping = true
+            Self.logger.info("Recognition service teardown fully acknowledged")
+            let completions = self.stopCompletions
+            self.stopCompletions.removeAll()
+            completions.forEach { $0() }
+        }
     }
 }

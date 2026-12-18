@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 
@@ -31,26 +32,26 @@ POSES = (
     ("Straight", 0.0, 0.0),
     # Vision's unmirrored camera yaw is opposite the user's mirrored selfie
     # direction: positive yaw is a physical turn to the user's left.
-    ("Left", 0.24, 0.0),
-    ("Top left", 0.24, -0.17),
-    ("Up", 0.0, -0.17),
-    ("Top right", -0.24, -0.17),
-    ("Right", -0.24, 0.0),
-    ("Bottom right", -0.24, 0.17),
-    ("Down", 0.0, 0.17),
-    ("Bottom left", 0.24, 0.17),
+    ("Left", 0.40, 0.0),
+    ("Top left", 0.40, -0.35),
+    ("Up", 0.0, -0.35),
+    ("Top right", -0.40, -0.35),
+    ("Right", -0.40, 0.0),
+    ("Bottom right", -0.40, 0.30),
+    ("Down", 0.0, 0.30),
+    ("Bottom left", 0.40, 0.30),
 )
 IMAGES_PER_POSE = 3
 NEUTRAL_READINGS_REQUIRED = 30
 HOLD_SECONDS = 0.5
 CAPTURE_INTERVAL = 0.5
-YAW_NEUTRAL_TOLERANCE = 0.17
-YAW_TARGET_TOLERANCE = 0.18
-# Neutral pitch varies with the user's natural head angle and laptop camera
-# placement. Keep the straight-ahead pose forgiving; guided up/down poses use
-# the narrower target tolerance below.
-PITCH_NEUTRAL_TOLERANCE = 0.28
-PITCH_TARGET_TOLERANCE = 0.15
+YAW_NEUTRAL_TOLERANCE = 0.14
+YAW_TARGET_TOLERANCE = 0.12
+# Keep the former screen-level downward range inside neutral; actual down and
+# diagonal poses now require a clearly distinct pitch from that baseline.
+PITCH_NEUTRAL_TOLERANCE = 0.18
+PITCH_UP_TARGET_TOLERANCE = 0.10
+PITCH_DOWN_TARGET_TOLERANCE = 0.12
 POSE_LABELS = {
     "Straight": "Look straight ahead",
     "Left": "Look left",
@@ -87,10 +88,15 @@ def evaluate_pose(yaw, pitch, neutral_yaw, neutral_pitch, target_yaw, target_pit
         if target_yaw == 0
         else abs(relative_yaw - target_yaw) <= YAW_TARGET_TOLERANCE
     )
+    pitch_target_tolerance = (
+        PITCH_UP_TARGET_TOLERANCE
+        if target_pitch < 0
+        else PITCH_DOWN_TARGET_TOLERANCE
+    )
     pitch_ok = (
         abs(relative_pitch) <= PITCH_NEUTRAL_TOLERANCE
         if target_pitch == 0
-        else abs(relative_pitch - target_pitch) <= PITCH_TARGET_TOLERANCE
+        else abs(relative_pitch - target_pitch) <= pitch_target_tolerance
     )
     if yaw_ok and pitch_ok:
         return True, "Hold position"
@@ -105,7 +111,7 @@ def evaluate_pose(yaw, pitch, neutral_yaw, neutral_pitch, target_yaw, target_pit
     elif not target_yaw and abs(relative_yaw) > YAW_NEUTRAL_TOLERANCE:
         adjustments.append("face the camera more directly")
     pitch_error = _angle_delta(float(target_pitch), relative_pitch)
-    if target_pitch and abs(pitch_error) > PITCH_TARGET_TOLERANCE:
+    if target_pitch and abs(pitch_error) > pitch_target_tolerance:
         direction = "down" if pitch_error > 0 else "up"
         adjustments.append(f"tilt your chin slightly {direction}")
     elif not target_pitch and abs(relative_pitch) > PITCH_NEUTRAL_TOLERANCE:
@@ -133,18 +139,48 @@ def _robust_angle_center(samples, column):
     return _angle_delta(center, 0.0)
 
 
-def run_vision_registration(username, frame_stream):
+def run_vision_registration(username, frame_stream, replace_existing=False, display_name=None):
     username = username.strip()
+    display_name = username if display_name is None else display_name.strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{3,32}", username):
-        raise ValueError("Username must contain 3-32 letters, numbers, _ or -.")
+        raise ValueError("Profile ID must contain 3-32 letters, numbers, _ or -.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{3,32}", display_name):
+        raise ValueError("Name must contain 3-32 letters, numbers, _ or -.")
 
     user_dir = REGISTERED_FACES_DIR / username
     embedding_path = EMBEDDINGS_DIR / f"{username}.npy"
     metadata_path = EMBEDDINGS_DIR / f"{username}.json"
-    if user_dir.exists() and any(user_dir.iterdir()):
-        raise FileExistsError(f"User {username} is already registered.")
-    if metadata_path.exists() or embedding_path.exists():
-        raise FileExistsError(f"An embedding profile for {username} already exists.")
+    previous_metadata = None
+    previous_embedding = None
+    if replace_existing:
+        try:
+            previous_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            previous_embedding = embedding_path.read_bytes()
+        except (OSError, json.JSONDecodeError) as error:
+            raise FileNotFoundError(f"Cannot recapture {username}: its existing profile is incomplete.") from error
+        if (
+            not isinstance(previous_metadata, dict)
+            or previous_metadata.get("username") != username
+            or previous_metadata.get("status") != "complete"
+            or previous_metadata.get("embedding_file") != embedding_path.name
+        ):
+            raise FileNotFoundError(f"Cannot recapture {username}: its existing profile is invalid.")
+    else:
+        if user_dir.exists() and any(user_dir.iterdir()):
+            raise FileExistsError(f"User {username} is already registered.")
+        if metadata_path.exists() or embedding_path.exists():
+            raise FileExistsError(f"An embedding profile for {username} already exists.")
+        completed_profiles = 0
+        if EMBEDDINGS_DIR.is_dir():
+            for existing_manifest in EMBEDDINGS_DIR.glob("*.json"):
+                try:
+                    existing_metadata = json.loads(existing_manifest.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(existing_metadata, dict) and existing_metadata.get("status") == "complete":
+                    completed_profiles += 1
+        if completed_profiles >= 3:
+            raise ValueError("Up to three face identities can be registered.")
 
     user_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     EMBEDDINGS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -343,10 +379,15 @@ def run_vision_registration(username, frame_stream):
         raise
 
     marker_path = user_dir / VISION_ALIGNED_MARKER
+    temporary_embedding = embedding_path.with_suffix(".npy.tmp")
+    temporary_manifest = metadata_path.with_suffix(".json.tmp")
     try:
         matrix = np.asarray(captured, dtype=np.float32).reshape(-1, 512)
         matrix /= np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-12)
-        np.save(embedding_path, matrix)
+        with temporary_embedding.open("wb") as embedding_file:
+            np.save(embedding_file, matrix)
+        os.chmod(temporary_embedding, 0o600)
+        os.replace(temporary_embedding, embedding_path)
         os.chmod(embedding_path, 0o600)
         marker_path.write_text(ALIGNMENT_VERSION, encoding="utf-8")
         os.chmod(marker_path, 0o600)
@@ -362,6 +403,7 @@ def run_vision_registration(username, frame_stream):
 
         metadata = {
             "username": username,
+            "display_name": display_name,
             "status": "complete",
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "total_images": len(captured),
@@ -376,17 +418,30 @@ def run_vision_registration(username, frame_stream):
             "source_crop_orientation": "unmirrored",
             "registration_pipeline": "AVFoundation+AppleVision",
             "embedding_file": embedding_path.name,
+            "enabled": previous_metadata.get("enabled", True) if previous_metadata else True,
             "output_error": None,
         }
-        metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        temporary_manifest.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        os.chmod(temporary_manifest, 0o600)
+        os.replace(temporary_manifest, metadata_path)
         os.chmod(metadata_path, 0o600)
+        shutil.rmtree(user_dir)
     except Exception:
-        embedding_path.unlink(missing_ok=True)
-        metadata_path.unlink(missing_ok=True)
-        marker_path.unlink(missing_ok=True)
-        for image_path in user_dir.iterdir():
-            if image_path.is_file() and image_path.suffix.lower() in {".png", ".jpg", ".jpeg"}:
-                image_path.unlink(missing_ok=True)
+        if previous_embedding is not None and previous_metadata is not None:
+            embedding_path.write_bytes(previous_embedding)
+            metadata_path.write_text(json.dumps(previous_metadata, indent=2), encoding="utf-8")
+            os.chmod(embedding_path, 0o600)
+            os.chmod(metadata_path, 0o600)
+        else:
+            embedding_path.unlink(missing_ok=True)
+            metadata_path.unlink(missing_ok=True)
+            marker_path.unlink(missing_ok=True)
+        temporary_embedding.unlink(missing_ok=True)
+        temporary_manifest.unlink(missing_ok=True)
+        if user_dir.is_dir():
+            for image_path in user_dir.iterdir():
+                if image_path.is_file() and image_path.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                    image_path.unlink(missing_ok=True)
         raise
 
     _emit(

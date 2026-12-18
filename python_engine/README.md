@@ -25,9 +25,12 @@ dependencies remain inside the signed app bundle.
 
 ## User data
 
-Registration images and embeddings stay under
-`~/Library/Application Support/Mac-Me-In`. The build phase does not package
-the engine's local `data` directory.
+Face profile embeddings and manifests are stored under
+`~/Library/Application Support/Mac-Me-In`. Captured images are temporary and
+the `registered_faces/<profile-id>` folder is removed after successful
+registration. Each enrollment has a unique internal profile ID, so multiple
+profiles can share the same display name. The build phase does not package the
+engine's local `data` directory.
 
 Development runs the SwiftUI app from Xcode so AVFoundation remains the only
 camera owner. The bundled local engine is launched by the app in both Debug

@@ -1,12 +1,27 @@
 import AVFoundation
+import AppKit
 import SwiftUI
 
 struct RegistrationNotchView: View {
     @ObservedObject var viewModel: RegistrationViewModel
     @FocusState private var nameFieldFocused: Bool
+    @State private var expansionProgress: CGFloat
 
     private let progressTickCount = 72
     private let radialSectionCount = 8
+    private let expandsFromNotch: Bool
+    private let compactSize: CGSize
+
+    init(
+        viewModel: RegistrationViewModel,
+        expandsFromNotch: Bool = false,
+        compactSize: CGSize = .zero
+    ) {
+        self.viewModel = viewModel
+        self.expandsFromNotch = expandsFromNotch
+        self.compactSize = compactSize
+        _expansionProgress = State(initialValue: expandsFromNotch ? 0 : 1)
+    }
 
     // Pose index 0 is Straight and intentionally has no radial section.
     // The remaining indices follow the registration sequence and map to
@@ -28,23 +43,38 @@ struct RegistrationNotchView: View {
                 }
             }
             .padding(.horizontal, 25)
-            .padding(.top, 30)
-            .padding(.bottom, 24)
+            .padding(.top, 40)
+            .padding(.bottom, 14)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .clipShape(NotchShape())
+        .clipShape(RegistrationExpansionShape(
+            progress: expansionProgress,
+            compactSize: compactSize
+        ))
         .frame(width: 356, height: 424)
         .animation(.easeInOut(duration: 0.28), value: viewModel.step)
+        .task {
+            guard expandsFromNotch else { return }
+            withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.48)) {
+                expansionProgress = 1
+            }
+        }
+        .task(id: viewModel.step) {
+            guard viewModel.step == .complete else { return }
+            try? await Task.sleep(nanoseconds: 1_250_000_000)
+            guard !Task.isCancelled else { return }
+            viewModel.finishSetup()
+        }
     }
 
     private var nameEntry: some View {
         VStack(spacing: 18) {
             Spacer(minLength: 20)
-            Text("Set up face recognition")
+            Text(viewModel.registrationTitle)
                 .font(.system(size: 21, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
-            Text("Create a local profile to get started.")
+            Text(viewModel.registrationDescription)
                 .font(.system(size: 13, weight: .regular, design: .rounded))
                 .foregroundStyle(.white.opacity(0.62))
             VStack(alignment: .leading, spacing: 8) {
@@ -55,6 +85,13 @@ struct RegistrationNotchView: View {
                 TextField("Your name", text: $viewModel.username)
                     .textFieldStyle(.plain)
                     .focused($nameFieldFocused)
+                    .onHover { hovering in
+                        (hovering ? NSCursor.iBeam : NSCursor.arrow).set()
+                    }
+                    .onSubmit {
+                        guard viewModel.isUsernameValid, !viewModel.isRunning else { return }
+                        viewModel.requestCameraPermission()
+                    }
                     .font(.system(size: 15, weight: .medium, design: .rounded))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
@@ -81,6 +118,10 @@ struct RegistrationNotchView: View {
                 .background(.white, in: Capsule())
             }
             .buttonStyle(.plain)
+            .onHover { hovering in
+                let isInteractive = viewModel.isUsernameValid && !viewModel.isRunning
+                (hovering && isInteractive ? NSCursor.pointingHand : NSCursor.arrow).set()
+            }
             .disabled(!viewModel.isUsernameValid || viewModel.isRunning)
             .opacity(viewModel.isUsernameValid ? 1 : 0.52)
             Text("Your face profile stays on this Mac. Camera access is requested only to capture your registration poses.")
@@ -106,7 +147,7 @@ struct RegistrationNotchView: View {
 
     private var liveCapture: some View {
         VStack(spacing: 8) {
-            Text("Face registration")
+            Text("Face Registration")
                 .font(.system(size: 18, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
             Text("POSE \(min(viewModel.poseIndex + 1, 9)) OF 9")
@@ -177,6 +218,9 @@ struct RegistrationNotchView: View {
             .font(.system(size: 12, weight: .medium, design: .rounded))
             .foregroundStyle(.white.opacity(0.55))
             .buttonStyle(.plain)
+            .onHover { hovering in
+                (hovering && !viewModel.isShowingFinalConfirmation ? NSCursor.pointingHand : NSCursor.arrow).set()
+            }
             .disabled(viewModel.isShowingFinalConfirmation)
         }
         .overlay(alignment: .topTrailing) {
@@ -227,29 +271,44 @@ struct RegistrationNotchView: View {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 42, weight: .regular))
                 .foregroundStyle(.green)
-            Text("Face profile ready")
+            Text("Setup complete")
                 .font(.system(size: 21, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
-            Text("Your registration stays in your local Application Support folder.")
+            Text("Face registration is complete. Your profile stays on this Mac.")
                 .font(.system(size: 13, weight: .regular, design: .rounded))
                 .foregroundStyle(.white.opacity(0.62))
                 .multilineTextAlignment(.center)
-            Button {
-                viewModel.finishSetup()
-            } label: {
-                Text("Start recognition")
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.black)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(.white, in: Capsule())
-            }
-            .buttonStyle(.plain)
+            Text("Face Unlock is ready")
+                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                .foregroundStyle(.green)
             Spacer()
         }
         .padding(.horizontal, 4)
     }
 
+}
+
+private struct RegistrationExpansionShape: Shape {
+    var progress: CGFloat
+    let compactSize: CGSize
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let progress = min(max(progress, 0), 1)
+        let width = compactSize.width + (rect.width - compactSize.width) * progress
+        let height = compactSize.height + (rect.height - compactSize.height) * progress
+        let expandedRect = CGRect(
+            x: rect.midX - width / 2,
+            y: rect.minY,
+            width: width,
+            height: height
+        )
+        return NotchShape().path(in: expandedRect)
+    }
 }
 
 private struct CameraPreview: NSViewRepresentable {
